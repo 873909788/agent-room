@@ -1,0 +1,8 @@
+# Agent Room 的 DSH 分身补丁（本机 headless profile 用）：
+# 本机没有 DEEPSEEK_API_KEY，走的是桌面端已登录的 deepseek-account 凭证，
+# 所以把默认模型路由指到 deepseek-account，跟 superagent/desktop 保持一致。
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: deepseek-account
+    model: deepseek-flash

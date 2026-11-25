@@ -1,0 +1,18 @@
+# Agent Room private data and local runtime
+hub.db
+hub.db-shm
+hub.db-wal
+token
+config.json
+instance.json
+runtime/
+work/
+shot/
+node_modules/
+*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
