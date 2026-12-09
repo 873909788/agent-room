@@ -104,7 +104,12 @@ async function main() {
   hub say <room> "内容" [--as lead] [--kind say]
   hub read <room> [--as lead] [--all|--since N] [--json]
   hub watch <room> [--as lead]
-  hub ask <room> --to codex|doubao|gemini|workbuddy|dsh|custom --text "要它做什么"
+  hub ask <room> --to codex|doubao|gemini|antigravity|workbuddy|dsh|custom --text "要它做什么"
+  hub delivery <task-id> [--json]
+  hub submit <task-id> --as antigravity --text "交付说明" --test "验证结果" --artifact "C:\\path\\file.md"
+  hub review <submission-id> --as codex --verdict pass|reject --text "审计结论"
+  hub approve <submission-id> --as gemini --verdict pass|reject --text "终审结论"
+  hub download <artifact-id> <保存路径>
   hub config [set custom_cmd "mytool --file {prompt_file}"]
   hub link
 
@@ -189,7 +194,7 @@ async function main() {
     const room = await resolveRoom(roomArg())
     const body = text(1)
     if (!room || !body) throw new Error('用法：hub say <room> "内容" [--as lead]')
-    const { message } = await api('POST', '/api/messages', { room, agent: whoami(), body, kind: flag('kind', 'say') })
+    const { message } = await api('POST', '/api/messages', { room, agent: whoami(), body, kind: flag('kind', 'say'), meta: { task_id: flag('task-id', undefined), subproject_id: flag('subproject', undefined) } })
     return console.log(`#${message.id} ${message.agent}: ${String(message.body).slice(0, 120)}`)
   }
 
@@ -246,9 +251,60 @@ async function main() {
     const to = String(flag('to', 'codex'))
     const body = String(flag('text', '') || text(1))
     if (!room || !body) throw new Error('用法：hub ask <room> --to codex --text "..."')
-    const { ticket } = await api('POST', '/api/ask', { room, to, text: body, from: whoami(), cwd: flag('cwd', undefined) })
+    const { ticket } = await api('POST', '/api/ask', { room, to, text: body, from: whoami(), cwd: flag('cwd', undefined), taskId: flag('task-id', ''), thread: has('thread') })
     if (ticket.kind === 'system') return console.log(ticket.body)
     return console.log(`已派发给 ${to}（占位消息 #${ticket.id}，回答到了会自动改写）`)
+  }
+
+  if (cmd === 'delivery') {
+    const id = roomArg()
+    if (!id) throw new Error('用法：hub delivery <task-id>')
+    const result = await api('GET', `/api/tasks/${encodeURIComponent(id)}/delivery`)
+    if (has('json')) return console.log(JSON.stringify(result, null, 2))
+    console.log(`任务：${result.task.title}\n状态：${result.task.status} / ${result.task.delivery_status}\n执行：${result.gate.executor} / 审计：${result.gate.auditor} / 终审：${result.gate.approver}`)
+    for (const s of result.submissions) {
+      console.log(`\nv${s.version} ${s.id} [${s.status}] ${s.summary}`)
+      for (const a of s.artifacts) console.log(`  文件 ${a.id} ${a.name} ${a.path} sha256=${a.sha256}`)
+      for (const r of s.reviews) console.log(`  ${r.role} ${r.reviewer} ${r.verdict}: ${r.body}`)
+    }
+    return
+  }
+
+  if (cmd === 'submit') {
+    const id = roomArg()
+    const summary = String(flag('text', ''))
+    if (!id || !summary) throw new Error('用法：hub submit <task-id> --as <执行人> --text "交付说明" --artifact "文件路径"')
+    let artifacts = []
+    const manifest = flag('artifacts', '')
+    if (manifest) {
+      const raw = existsSync(String(manifest)) ? readFileSync(String(manifest), 'utf8') : String(manifest)
+      artifacts = JSON.parse(raw)
+    } else if (flag('artifact', '')) artifacts = [{ path: String(flag('artifact', '')) }]
+    const result = await api('POST', `/api/tasks/${encodeURIComponent(id)}/submit`, { from: whoami(), summary, test_report: String(flag('test', '')), artifacts })
+    return console.log(JSON.stringify({ ok: true, task_id: result.task.id, delivery_status: result.task.delivery_status, submission: result.current }, null, 2))
+  }
+
+  if (cmd === 'review' || cmd === 'approve') {
+    const id = roomArg()
+    const verdict = String(flag('verdict', ''))
+    const body = String(flag('text', ''))
+    if (!id || !verdict || !body) throw new Error(`用法：hub ${cmd} <submission-id> --as <审批人> --verdict pass|reject --text "结论"`)
+    const result = await api('POST', `/api/submissions/${encodeURIComponent(id)}/${cmd}`, { from: whoami(), verdict, body })
+    return console.log(JSON.stringify({ ok: true, task_id: result.task.id, task_status: result.task.status, delivery_status: result.task.delivery_status, submission: result.current }, null, 2))
+  }
+
+  if (cmd === 'download') {
+    const id = roomArg()
+    const destination = positional()[1]
+    if (!id || !destination) throw new Error('用法：hub download <artifact-id> <保存路径>')
+    const res = await fetch(`${BASE}/api/artifacts/${encodeURIComponent(id)}/download`, { headers: { 'x-hub-token': token() } })
+    if (!res.ok) {
+      let message = `${res.status} ${res.statusText}`
+      try { message = (await res.json()).error || message } catch {}
+      throw new Error(message)
+    }
+    writeFileSync(destination, Buffer.from(await res.arrayBuffer()))
+    return console.log(`已下载：${destination}`)
   }
 
   if (cmd === 'config') {

@@ -1,6 +1,6 @@
 ---
 name: agent-room
-description: 启动、迁移和使用本机 Agent Room 多 Agent 聊天室，与 DeepSeek Harness（lead）、Codex、豆包、Gemini、YG 围绕同一项目持续沟通。用于用户提到“房间 / 聊天室 / agent room / 需求室”、打开或一键启动服务、换电脑部署、导出 Skill、读取或发送房间消息、给 Codex/DSH 等 Agent 派活时；不用于统一模型 API 调用，Agent 只通过本机 CLI 协作。
+description: 启动、迁移和使用本机 Agent Room 多 Agent 项目管理系统，与 DeepSeek Harness、Codex、豆包、Gemini、Antigravity、YG 围绕同一项目持续沟通。用于项目群聊、主任务与子项目、执行人提交、Codex 独立审计、Gemini 负责人终审、交付物下载与全程留痕；也用于打开服务、导出 Skill、读取或发送房间消息和派活。不用于统一模型 API 调用，Agent 通过本机 CLI 或 Agent HUD 协作。
 ---
 
 # Agent Room
@@ -57,6 +57,35 @@ $room = "$skillRoot\scripts\Invoke-AgentRoom.ps1"
 ```
 
 Codex、豆包和 DSH 按 `项目 + Agent` 绑定原生 CLI 会话。首次建立会话后，后续派活必须续用同一 session id，并通过队列避免同一会话并发写入。普通报错不得换会话；只有明确检测到上下文上限，才携带项目交接记录建立下一代会话。房间公共历史不等于 Agent 的私有连续会话，是否绑定成功以 `sessions` 和网页会话状态为准。
+
+## 交付审批与真实留痕
+
+默认门禁是：`执行人提交 → Codex 审计 → Gemini 负责人终审 → 判定交付`。页面勾选、任务编辑或聊天中的“通过”都不能代替审批；只有终审 API 返回成功才把任务置为已完成并移动到交付阶段。
+
+```powershell
+& $room delivery <task-id> --json
+& $room submit <task-id> --as antigravity --text "交付说明" --test "实际验证" --artifact "C:\path\file.md"
+& $room review <submission-id> --as codex --verdict pass --text "已核对交付物与验收条件"
+& $room approve <submission-id> --as gemini --verdict pass --text "同意判定交付"
+& $room download <artifact-id> "C:\path\downloaded-file.md"
+```
+
+- 只用自己的身份执行对应环节，不代替执行人、审计人或终审人操作。
+- 提交和审批前必须读取实际交付物；交付物登记路径、大小和 SHA-256，下载需要 Hub token。
+- 退回后必须提交新版本并重新审批；首次提交后角色锁定，已交付任务不能覆盖审批链。
+- 提交、审计、终审、退回和下载入口都保留在原任务时间线；项目文件页汇总真实交付物。
+
+## Antigravity 与 Gemini 互通
+
+Antigravity 通过 Agent HUD 收取完整任务，再用 CLI 回原房间。`delivered:true` 只代表 HUD 接受投递，原房间出现真实回帖或交付事件才算成功。个人版 Gemini CLI 不可用时，设置 `gemini_driver=antigravity`，由独立 Antigravity/Gemini 会话执行 `gemini` 身份。
+
+```powershell
+& $room config set agent_hud_bridge "C:\path\agent_hud_mcp.py"
+& $room config set agent_hud_python "C:\path\python.exe"
+& $room config set gemini_driver antigravity
+```
+
+适配器会把当前 `HUB_HOME` 和 `HUB_URL` 显式传给 Antigravity，避免隔离测试误读正式库。跨工作区读取交付物时可配置 `antigravity_bypass_sandbox=true`；只应在用户明确授权的本机自动化环境使用。需要更长审批时间时，在启动服务前设置 `HUB_ASK_TIMEOUT=600`。
 
 ## 多项目与重新打包
 

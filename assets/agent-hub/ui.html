@@ -130,13 +130,15 @@ main{gap:12px}header{padding:17px 21px;border:1px solid #fff;border-radius:20px;
       <button data-mention="@codex">@codex</button>
       <button data-mention="@doubao">@豆包</button>
       <button data-mention="@gemini">@Gemini</button>
+      <button data-mention="@antigravity">@Antigravity</button>
       <button data-mention="@workbuddy">@WorkBuddy</button>
       <button data-ask="dsh">派活给 DSH 分身</button>
       <button data-ask="gemini">派活给 Gemini</button>
+      <button data-ask="antigravity">派活给 Antigravity</button>
       <button data-ask="workbuddy">派活给 WorkBuddy</button>
     </div>
     <div class="box">
-      <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行；以 @codex / @doubao / @gemini / @workbuddy / @dsh 开头会自动派活）"></textarea>
+      <textarea id="input" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行；以 @codex / @doubao / @gemini / @antigravity / @workbuddy / @dsh 开头会自动派活）"></textarea>
       <button class="send" id="send">发送</button>
     </div>
     <div class="hint" id="hint">同一项目、同一 Agent 固定续用原 CLI 会话；只有上下文达到上限才会携带交接记录续接新会话。</div>
@@ -146,11 +148,11 @@ main{gap:12px}header{padding:17px 21px;border:1px solid #fff;border-radius:20px;
 const $ = (s) => document.querySelector(s);
 const COLORS = {
   lead:'#57a6ff', codex:'#4ade80', doubao:'#ff9f45', yg:'#c084fc', hub:'#7c8798',
-  'dsh-worker':'#2dd4bf', gemini:'#7aa2ff', workbuddy:'#f472b6', trae:'#38bdf8', custom:'#94a3b8'
+  'dsh-worker':'#2dd4bf', gemini:'#7aa2ff', antigravity:'#c084fc', workbuddy:'#f472b6', trae:'#38bdf8', custom:'#94a3b8'
 };
 const NAMES = {
   lead:'DSH · lead', codex:'Codex', doubao:'豆包', yg:'YG / 豆包桥', hub:'Room',
-  'dsh-worker':'DSH · 分身', gemini:'Gemini', workbuddy:'WorkBuddy', trae:'TRAE', custom:'自定义 CLI'
+  'dsh-worker':'DSH · 分身', gemini:'Gemini', antigravity:'Antigravity', workbuddy:'WorkBuddy', trae:'TRAE', custom:'自定义 CLI'
 };
 const token = new URLSearchParams(location.search).get('token') || '';
 let rooms = [], room = null, since = 0, es = null, activeSubproject = new URLSearchParams(location.search).get('subproject') || '';
@@ -235,7 +237,7 @@ async function createProject(){
   const button = $('#newProject'); button.disabled = true;
   try{
     const id = `project-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,6)}`;
-    const members = rooms.find(r => r.id === room)?.members || ['lead','codex','doubao','gemini','workbuddy','yg'];
+    const members = rooms.find(r => r.id === room)?.members || ['lead','codex','doubao','gemini','antigravity','workbuddy','yg'];
     const { room: created } = await api('/api/rooms', {
       method:'POST', body:JSON.stringify({ id, name, topic:'', members, stage:'立项' })
     });
@@ -288,7 +290,7 @@ async function openRoom(id){
 async function loadRoster(){
   const { agents } = await api('/api/roster');
   const meta = rooms.find(r => r.id === room);
-  const members = [...new Set([...(meta?.members || ['lead','codex','doubao','gemini','workbuddy','yg']), ...rooms.filter(r => r.parent_id === room).map(r => r.agent_id), 'yg'])];
+  const members = [...new Set([...(meta?.members || ['lead','codex','doubao','gemini','antigravity','workbuddy','yg']), ...rooms.filter(r => r.parent_id === room).map(r => r.agent_id), 'yg'])];
   const live = new Set(agents.map(a => a.name));
   $('#roster').innerHTML = members.map(n => `
     <div class="who"><span class="dot ${live.has(n)?'on':''}"></span>${esc(NAMES[n]||n)}</div>`).join('');
@@ -303,7 +305,7 @@ async function send(){
     const body = sub ? `[子项目：${sub.name}] ${text}` : text;
     const m = (await api('/api/messages', { method:'POST', body: JSON.stringify({ room, agent:'yg', body, meta:{ subproject:sub?.id||'' } }) })).message;
     addMsg(m);
-    const m2 = text.match(/^@(lead|codex|doubao|gemini|workbuddy|dsh-worker|dsh|custom|trae)\b/i);
+    const m2 = text.match(/^@(lead|codex|doubao|gemini|antigravity|workbuddy|dsh-worker|dsh|custom|trae)\b/i);
     const to = m2 ? m2[1].toLowerCase() : (sub?.agent_id || '');
     if (to){
       await api('/api/ask', { method:'POST', body: JSON.stringify({ room, to, text, from:'yg', subproject:sub?.id||'' }) });

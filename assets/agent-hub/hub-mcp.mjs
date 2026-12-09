@@ -66,17 +66,42 @@ const tools = [
   },
   {
     name: 'room_ask',
-    description: '把一条任务需求派给房间里的另一个 agent（codex / doubao / dsh / gemini / workbuddy / custom）真实执行，回答会自动回到房间。',
+    description: '把任务派给 codex / doubao / dsh / gemini / antigravity / workbuddy / custom 真实执行，回答会自动回到房间。',
     inputSchema: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: '派给谁：codex | doubao | dsh | gemini | workbuddy | custom' },
+        to: { type: 'string', description: '派给谁：codex | doubao | dsh | gemini | antigravity | workbuddy | custom' },
         text: { type: 'string', description: '要它做什么' },
         room: { type: 'string', description: `房间 id，默认 ${DEFAULT_ROOM}` },
       },
       required: ['to', 'text'],
       additionalProperties: false,
     },
+  },
+  {
+    name: 'task_get',
+    description: '读取任务交付门禁、全部提交版本、沟通时间线、审计/终审结论和交付物路径。审批前必须先读。',
+    inputSchema: { type: 'object', properties: { task_id: { type: 'string' } }, required: ['task_id'], additionalProperties: false },
+  },
+  {
+    name: 'task_submit',
+    description: `以固定身份 ${AGENT} 提交任务交付；只有指定执行人可用。必须提供真实文件路径，提交后自动通知 Codex 审计。`,
+    inputSchema: {
+      type: 'object', properties: {
+        task_id: { type: 'string' }, summary: { type: 'string' }, test_report: { type: 'string' },
+        artifacts: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, path: { type: 'string' } }, required: ['path'] } },
+      }, required: ['task_id', 'summary', 'artifacts'], additionalProperties: false,
+    },
+  },
+  {
+    name: 'task_review',
+    description: `以固定身份 ${AGENT} 审计提交版本；只有指定审计人可用。pass 进入 Gemini 终审，reject 退回执行人。`,
+    inputSchema: { type: 'object', properties: { submission_id: { type: 'string' }, verdict: { type: 'string', enum: ['pass', 'reject'] }, text: { type: 'string' } }, required: ['submission_id', 'verdict', 'text'], additionalProperties: false },
+  },
+  {
+    name: 'task_approve',
+    description: `以固定身份 ${AGENT} 终审提交版本；只有上级负责人可用。Codex 审计 pass 后才允许判定交付。`,
+    inputSchema: { type: 'object', properties: { submission_id: { type: 'string' }, verdict: { type: 'string', enum: ['pass', 'reject'] }, text: { type: 'string' } }, required: ['submission_id', 'verdict', 'text'], additionalProperties: false },
   },
 ]
 
@@ -93,12 +118,28 @@ async function callTool(name, args = {}) {
     return `#${room} 最近消息：\n` + messages.map(fmt).join('\n')
   }
   if (name === 'room_say') {
-    const { message } = await api('POST', '/api/messages', { room, agent: args.agent || AGENT, body: args.text })
+    const { message } = await api('POST', '/api/messages', { room, agent: AGENT, body: args.text })
     return `已发送到 #${room}（#${message.id}）`
   }
   if (name === 'room_ask') {
     const { ticket } = await api('POST', '/api/ask', { room, to: args.to, text: args.text, from: AGENT })
     return `已派给 ${args.to}（占位消息 #${ticket.id}），回答会出现在 #${room} 里。`
+  }
+  if (name === 'task_get') {
+    const [delivery, timeline] = await Promise.all([
+      api('GET', `/api/tasks/${encodeURIComponent(args.task_id)}/delivery`),
+      api('GET', `/api/tasks/${encodeURIComponent(args.task_id)}/comments`),
+    ])
+    return JSON.stringify({ ...delivery, timeline: timeline.comments }, null, 2)
+  }
+  if (name === 'task_submit') {
+    const result = await api('POST', `/api/tasks/${encodeURIComponent(args.task_id)}/submit`, { from: AGENT, summary: args.summary, test_report: args.test_report || '', artifacts: args.artifacts })
+    return JSON.stringify({ ok: true, task_id: result.task.id, delivery_status: result.task.delivery_status, current: result.current }, null, 2)
+  }
+  if (name === 'task_review' || name === 'task_approve') {
+    const action = name === 'task_review' ? 'review' : 'approve'
+    const result = await api('POST', `/api/submissions/${encodeURIComponent(args.submission_id)}/${action}`, { from: AGENT, verdict: args.verdict, body: args.text })
+    return JSON.stringify({ ok: true, task_id: result.task.id, task_status: result.task.status, delivery_status: result.task.delivery_status, current: result.current }, null, 2)
   }
   throw new Error('unknown tool: ' + name)
 }
@@ -115,7 +156,7 @@ async function handle(msg) {
       result: {
         protocolVersion: params?.protocolVersion || '2024-11-05',
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'agent-room', version: '1.0.0' },
+        serverInfo: { name: 'agent-room', version: '1.1.0' },
       },
     })
   }

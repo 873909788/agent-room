@@ -4,8 +4,8 @@
 import { createServer } from 'node:http'
 import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync, statSync, createReadStream } from 'node:fs'
+import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -127,7 +127,12 @@ CREATE TABLE IF NOT EXISTS project_tasks (
   creator     TEXT NOT NULL DEFAULT 'yg',
   due_date    TEXT NOT NULL DEFAULT '',
   created_ts  TEXT NOT NULL,
-  updated_ts  TEXT NOT NULL
+  updated_ts  TEXT NOT NULL,
+  executor    TEXT NOT NULL DEFAULT '',
+  auditor     TEXT NOT NULL DEFAULT 'codex',
+  approver    TEXT NOT NULL DEFAULT 'gemini',
+  delivery_status TEXT NOT NULL DEFAULT 'draft',
+  active_submission_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_project_tasks_room ON project_tasks(room, stage, created_ts);
 CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -142,6 +147,43 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
   last_used_ts  TEXT NOT NULL,
   PRIMARY KEY (room, agent)
 );
+
+CREATE TABLE IF NOT EXISTS task_submissions (
+  id           TEXT PRIMARY KEY,
+  task_id      TEXT NOT NULL,
+  version      INTEGER NOT NULL,
+  submitted_by TEXT NOT NULL,
+  summary      TEXT NOT NULL,
+  test_report  TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'submitted',
+  created_ts   TEXT NOT NULL,
+  UNIQUE(task_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_task_submissions_task ON task_submissions(task_id, version);
+
+CREATE TABLE IF NOT EXISTS task_reviews (
+  id            TEXT PRIMARY KEY,
+  submission_id TEXT NOT NULL,
+  task_id       TEXT NOT NULL,
+  role          TEXT NOT NULL,
+  reviewer      TEXT NOT NULL,
+  verdict       TEXT NOT NULL,
+  body          TEXT NOT NULL,
+  created_ts    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_reviews_submission ON task_reviews(submission_id, created_ts);
+
+CREATE TABLE IF NOT EXISTS task_artifacts (
+  id            TEXT PRIMARY KEY,
+  submission_id TEXT NOT NULL,
+  task_id       TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  size          INTEGER NOT NULL,
+  sha256        TEXT NOT NULL,
+  created_ts    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_submission ON task_artifacts(submission_id);
 `)
 
 // 老房间数据库原地升级，不删消息、不重建项目。
@@ -159,10 +201,27 @@ for (const [name, definition] of [
 ]) {
   if (!roomColumns.has(name)) db.exec(`ALTER TABLE rooms ADD COLUMN ${name} ${definition}`)
 }
+const taskColumns = new Set(db.prepare('PRAGMA table_info(project_tasks)').all().map((c) => c.name))
+for (const [name, definition] of [
+  ['executor', "TEXT NOT NULL DEFAULT ''"],
+  ['auditor', "TEXT NOT NULL DEFAULT 'codex'"],
+  ['approver', "TEXT NOT NULL DEFAULT 'gemini'"],
+  ['delivery_status', "TEXT NOT NULL DEFAULT 'draft'"],
+  ['active_submission_id', "TEXT NOT NULL DEFAULT ''"],
+]) {
+  if (!taskColumns.has(name)) db.exec(`ALTER TABLE project_tasks ADD COLUMN ${name} ${definition}`)
+}
+db.prepare("UPDATE project_tasks SET executor = owner WHERE executor = '' AND owner IN ('codex','doubao','dsh-worker','gemini','workbuddy','custom','antigravity','yg')").run()
+db.prepare("UPDATE project_tasks SET delivery_status = 'delivered' WHERE status = '已完成' AND delivery_status = 'draft'").run()
 
 const now = () => new Date().toISOString()
 const j = (v) => (v == null ? null : JSON.stringify(v))
 const parse = (s) => { try { return s ? JSON.parse(s) : null } catch { return null } }
+for (const room of db.prepare("SELECT id, members FROM rooms WHERE parent_id = ''").all()) {
+  const members = parse(room.members) || []
+  const next = [...new Set([...members, 'codex', 'gemini', 'antigravity'])]
+  if (next.length !== members.length) db.prepare('UPDATE rooms SET members = ? WHERE id = ?').run(j(next), room.id)
+}
 
 /* --------------------------------- rooms --------------------------------- */
 
@@ -170,7 +229,7 @@ const STAGES = ['立项', '需求', '开发', '测试', '交付', '跟进']
 const LIFECYCLES = ['待评估', '已立项', '已交付', '已废弃']
 const PROJECT_AGENTS = {
   codex: 'Codex', doubao: '豆包', 'dsh-worker': 'DSH 分身',
-  gemini: 'Gemini', workbuddy: 'WorkBuddy', custom: '自定义 CLI',
+  gemini: 'Gemini', antigravity: 'Antigravity', workbuddy: 'WorkBuddy', custom: '自定义 CLI',
 }
 function validAssignedAgent(value, required = false) {
   const agent = String(value || '').trim()
@@ -263,6 +322,23 @@ function updateProjectStage({ room, stage, start_date, end_date, progress, modul
 
 const TASK_STATUSES = ['未完成', '进行中', '已完成']
 const TASK_PRIORITIES = ['较低', '普通', '较高', '紧急']
+const DELIVERY_STATUSES = ['draft', 'submitted', 'audit_approved', 'changes_requested', 'delivered']
+const ACTOR_ALIASES = { '豆包': 'doubao', 'deepseek': 'dsh-worker', dsh: 'dsh-worker', lead: 'dsh-worker', 'codex-main': 'codex', 'gemini-cli': 'gemini', '你': 'yg' }
+function actorId(value) {
+  const raw = String(value || 'yg').trim()
+  return ACTOR_ALIASES[raw] || ACTOR_ALIASES[raw.toLowerCase()] || raw.toLowerCase()
+}
+function validDeliveryAgent(value, fallback, label, allowHuman = false) {
+  const agent = actorId(value ?? fallback)
+  if (allowHuman && agent === 'yg') return agent
+  if (!PROJECT_AGENTS[agent]) throw Object.assign(new Error(`${label}必须是：${Object.keys(PROJECT_AGENTS).join(' / ')}${allowHuman ? ' / yg' : ''}`), { code: 400 })
+  return agent
+}
+function taskById(id) {
+  const task = db.prepare('SELECT * FROM project_tasks WHERE id = ?').get(id)
+  if (!task) throw Object.assign(new Error('任务不存在'), { code: 404 })
+  return task
+}
 function validChoice(value, allowed, fallback, label) {
   const next = String(value ?? fallback).trim() || fallback
   if (!allowed.includes(next)) throw Object.assign(new Error(`${label}必须是：${allowed.join(' / ')}`), { code: 400 })
@@ -277,27 +353,33 @@ function listTasks(room) {
   if (!getRoom(room)) throw Object.assign(new Error('项目不存在'), { code: 404 })
   return db.prepare('SELECT * FROM project_tasks WHERE room = ? ORDER BY created_ts ASC').all(room)
 }
-function createTask({ room, stage, title, module, status, priority, owner, creator, due_date }) {
+function createTask({ room, stage, title, module, status, priority, owner, creator, due_date, executor, auditor, approver }) {
   const project = getRoom(room)
   if (!project) throw Object.assign(new Error('项目不存在'), { code: 404 })
   stage = validStage(stage)
   title = String(title || '').trim()
   if (!title) throw Object.assign(new Error('任务标题不能为空'), { code: 400 })
   if (title.length > 120) throw Object.assign(new Error('任务标题不能超过 120 个字符'), { code: 400 })
+  const nextStatus = validChoice(status, TASK_STATUSES, '未完成', '任务状态')
+  if (nextStatus === '已完成') throw Object.assign(new Error('新任务不能直接完成：必须提交交付物，经 Codex 审计和 Gemini 终审'), { code: 409 })
+  const nextExecutor = validDeliveryAgent(executor, project.parent_id ? project.agent_id : 'yg', '执行人', true)
+  const nextAuditor = validDeliveryAgent(auditor, 'codex', '审计人')
+  const nextApprover = validDeliveryAgent(approver, 'gemini', '终审负责人')
+  if (nextAuditor === nextApprover) throw Object.assign(new Error('审计人与终审负责人不能是同一个智能体'), { code: 400 })
   const id = 'task-' + randomUUID()
   const ts = now()
   db.prepare(`INSERT INTO project_tasks
-    (id, room, stage, title, module, status, priority, owner, creator, due_date, created_ts, updated_ts)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(id, room, stage, title, validTaskModule(stage, module), validChoice(status, TASK_STATUSES, '未完成', '任务状态'),
+    (id, room, stage, title, module, status, priority, owner, creator, due_date, created_ts, updated_ts, executor, auditor, approver, delivery_status, active_submission_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft','')`)
+    .run(id, room, stage, title, validTaskModule(stage, module), nextStatus,
       validChoice(priority, TASK_PRIORITIES, '普通', '优先级'), String(owner ?? (project.parent_id ? project.owner : '')).trim().slice(0, 80),
-      String(creator || 'yg').trim().slice(0, 40) || 'yg', validDate(due_date, '截止日期'), ts, ts)
-  addMessage({ room, agent: 'hub', kind: 'task_activity', body: `你 创建了任务「${title}」`, meta: { task_id: id } })
-  return db.prepare('SELECT * FROM project_tasks WHERE id = ?').get(id)
+      String(creator || 'yg').trim().slice(0, 40) || 'yg', validDate(due_date, '截止日期'), ts, ts,
+      nextExecutor, nextAuditor, nextApprover)
+  addMessage({ room, agent: 'hub', kind: 'task_activity', body: `你 创建了任务「${title}」；执行：${nextExecutor} / 审计：${nextAuditor} / 终审：${nextApprover}`, meta: { task_id: id } })
+  return taskById(id)
 }
 function updateTask(id, payload) {
-  const current = db.prepare('SELECT * FROM project_tasks WHERE id = ?').get(id)
-  if (!current) throw Object.assign(new Error('任务不存在'), { code: 404 })
+  const current = taskById(id)
   const stage = payload.stage === undefined ? current.stage : validStage(payload.stage)
   const title = payload.title === undefined ? current.title : String(payload.title).trim()
   if (!title) throw Object.assign(new Error('任务标题不能为空'), { code: 400 })
@@ -305,13 +387,27 @@ function updateTask(id, payload) {
   const module = payload.module === undefined
     ? (STAGE_MODULES[stage].includes(current.module) ? current.module : DEFAULT_STAGE_MODULES[stage][0])
     : validTaskModule(stage, payload.module)
-  db.prepare(`UPDATE project_tasks SET stage=?, title=?, module=?, status=?, priority=?, owner=?, due_date=?, updated_ts=? WHERE id=?`)
-    .run(stage, title, module, validChoice(payload.status, TASK_STATUSES, current.status, '任务状态'),
+  const nextStatus = validChoice(payload.status, TASK_STATUSES, current.status, '任务状态')
+  if (current.delivery_status === 'delivered' && nextStatus !== '已完成') throw Object.assign(new Error('已交付任务的审批记录不可回退；请另建后续任务'), { code: 409 })
+  if (nextStatus === '已完成' && current.delivery_status !== 'delivered') {
+    throw Object.assign(new Error('禁止绕过交付门禁：须由执行人提交，Codex 审计通过，再由 Gemini 终审通过'), { code: 409 })
+  }
+  const submissionCount = db.prepare('SELECT COUNT(*) c FROM task_submissions WHERE task_id = ?').get(id).c
+  const executor = validDeliveryAgent(payload.executor, current.executor || (getRoom(current.room)?.agent_id || 'yg'), '执行人', true)
+  const auditor = validDeliveryAgent(payload.auditor, current.auditor || 'codex', '审计人')
+  const approver = validDeliveryAgent(payload.approver, current.approver || 'gemini', '终审负责人')
+  if (auditor === approver) throw Object.assign(new Error('审计人与终审负责人不能是同一个智能体'), { code: 400 })
+  if (submissionCount && (executor !== current.executor || auditor !== current.auditor || approver !== current.approver)) {
+    throw Object.assign(new Error('已有提交记录后不能更换执行、审计或终审角色；请保留原审批链'), { code: 409 })
+  }
+  db.prepare(`UPDATE project_tasks SET stage=?, title=?, module=?, status=?, priority=?, owner=?, due_date=?, executor=?, auditor=?, approver=?, updated_ts=? WHERE id=?`)
+    .run(stage, title, module, nextStatus,
       validChoice(payload.priority, TASK_PRIORITIES, current.priority, '优先级'),
       payload.owner === undefined ? current.owner : String(payload.owner).trim().slice(0, 80),
-      payload.due_date === undefined ? current.due_date : validDate(payload.due_date, '截止日期'), now(), id)
-  const next = db.prepare('SELECT * FROM project_tasks WHERE id = ?').get(id)
-  const changed = ['stage', 'title', 'module', 'status', 'priority', 'owner', 'due_date'].some((key) => next[key] !== current[key])
+      payload.due_date === undefined ? current.due_date : validDate(payload.due_date, '截止日期'),
+      executor, auditor, approver, now(), id)
+  const next = taskById(id)
+  const changed = ['stage', 'title', 'module', 'status', 'priority', 'owner', 'due_date', 'executor', 'auditor', 'approver'].some((key) => next[key] !== current[key])
   if (changed) {
     const body = next.status !== current.status
       ? `任务状态从「${current.status}」改为「${next.status}」`
@@ -356,6 +452,166 @@ async function addTaskComment(id, { body, from = 'yg', subproject_id = '' }) {
   return { comment, ticket }
 }
 
+function submissionById(id) {
+  const submission = db.prepare('SELECT * FROM task_submissions WHERE id = ?').get(id)
+  if (!submission) throw Object.assign(new Error('提交版本不存在'), { code: 404 })
+  return submission
+}
+
+function artifactView(a) {
+  return { id: a.id, submission_id: a.submission_id, task_id: a.task_id, name: a.name, path: a.path, size: a.size, sha256: a.sha256, created_ts: a.created_ts, download_url: `/api/artifacts/${encodeURIComponent(a.id)}/download` }
+}
+
+function deliveryView(taskId) {
+  const task = taskById(taskId)
+  const submissions = db.prepare('SELECT * FROM task_submissions WHERE task_id = ? ORDER BY version ASC').all(taskId).map((s) => ({
+    ...s,
+    artifacts: db.prepare('SELECT * FROM task_artifacts WHERE submission_id = ? ORDER BY created_ts ASC, id ASC').all(s.id).map(artifactView),
+    reviews: db.prepare('SELECT * FROM task_reviews WHERE submission_id = ? ORDER BY created_ts ASC').all(s.id),
+  }))
+  return {
+    task,
+    submissions,
+    current: submissions.find((s) => s.id === task.active_submission_id) || null,
+    gate: { executor: task.executor, auditor: task.auditor, approver: task.approver, delivered: task.delivery_status === 'delivered' },
+  }
+}
+
+function deliveryCommand(action, submission, task) {
+  const node = `"${process.execPath}"`
+  const cli = `"${path.join(HERE, 'hub.mjs')}"`
+  const role = action === 'review' ? task.auditor : task.approver
+  return `& ${node} ${cli} ${action} "${submission.id}" --as ${role} --verdict pass --text "填写真实结论"`
+}
+
+async function notifyDelivery(task, submission, to, action) {
+  if (!PROJECT_AGENTS[to]) return null
+  if (!['review', 'approve'].includes(action)) {
+    const delivered = action === 'delivered'
+    const text = delivered
+      ? `【交付完成通知】任务「${task.title}」的 v${submission.version} 已通过 Codex 审计和 Gemini 终审，任务ID：${task.id}，提交ID：${submission.id}。请读取任务时间线确认结果，不需要重复审批。`
+      : `【退回修改通知】任务「${task.title}」的 v${submission.version} 已被退回。任务ID：${task.id}，提交ID：${submission.id}。请读取任务时间线中的审计/终审意见，修改后提交新版本；新版本必须重新经过 Codex 审计和 Gemini 终审，不能直接把任务标为完成。`
+    return ask({ room: task.room, to, text, from: 'hub', taskId: task.id, thread: true })
+  }
+  const view = deliveryView(task.id)
+  const current = view.submissions.find((s) => s.id === submission.id)
+  const files = current?.artifacts?.map((a) => `${a.name} | ${a.path} | sha256=${a.sha256}`).join('\n') || '无'
+  const isAudit = action === 'review'
+  const text = `【${isAudit ? 'Codex 审计任务' : 'Gemini 终审任务'}】任务「${task.title}」已到达你的审批环节。\n任务ID：${task.id}\n提交ID：${submission.id}（v${submission.version}）\n执行人：${submission.submitted_by}\n交付说明：${submission.summary}\n测试/验证：${submission.test_report || '未填写'}\n交付物：\n${files}\n\n请先读取任务时间线和实际交付物，不能只看状态。${isAudit ? '你是审计人，只能审计；通过后由 Gemini 终审。' : '你是上级负责人，Codex 已审计通过；你拥有最终通过或退回权力。'}\n实际判定请调用 agent_room MCP 的 ${isAudit ? 'task_review' : 'task_approve'}，或在本机 PowerShell 执行：\n${deliveryCommand(action, submission, task)}\n不通过时把 --verdict 改为 reject，并在 --text 写明退回原因。不要只在聊天里声称已验收。`
+  return ask({ room: task.room, to, text, from: 'hub', taskId: task.id, thread: true })
+}
+
+function registerArtifacts(taskId, submissionId, artifacts, ts) {
+  if (!Array.isArray(artifacts) || artifacts.length === 0) throw Object.assign(new Error('至少登记一个真实交付物文件'), { code: 400 })
+  if (artifacts.length > 20) throw Object.assign(new Error('每次最多提交 20 个交付物'), { code: 400 })
+  return artifacts.map((item) => {
+    const input = typeof item === 'string' ? { path: item } : (item || {})
+    const filePath = path.resolve(String(input.path || input.file || '').trim())
+    if (!filePath || !existsSync(filePath) || !statSync(filePath).isFile()) throw Object.assign(new Error(`交付物不是可读文件：${input.path || input.file || '(空路径)'}`), { code: 400 })
+    const stat = statSync(filePath)
+    if (stat.size > 100 * 1024 * 1024) throw Object.assign(new Error(`单个交付物不能超过 100MB：${filePath}`), { code: 400 })
+    const name = String(input.name || path.basename(filePath)).trim().slice(0, 180) || path.basename(filePath)
+    const id = 'artifact-' + randomUUID()
+    const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex')
+    db.prepare(`INSERT INTO task_artifacts (id, submission_id, task_id, name, path, size, sha256, created_ts) VALUES (?,?,?,?,?,?,?,?)`)
+      .run(id, submissionId, taskId, name, filePath, stat.size, sha256, ts)
+    return db.prepare('SELECT * FROM task_artifacts WHERE id = ?').get(id)
+  })
+}
+
+async function submitDelivery(taskId, { from = 'yg', summary, test_report = '', artifacts = [] }) {
+  const task = taskById(taskId)
+  const actor = actorId(from)
+  const room = getRoom(task.room)
+  const expected = task.executor || room?.agent_id || 'yg'
+  if (actor !== expected) throw Object.assign(new Error(`只有指定执行人 ${expected} 能提交本任务；当前身份为 ${actor}`), { code: 403 })
+  if (task.delivery_status === 'delivered') throw Object.assign(new Error('任务已交付，不能覆盖已通过的审批链'), { code: 409 })
+  if (['submitted', 'audit_approved'].includes(task.delivery_status)) throw Object.assign(new Error('当前提交仍在审批中；如需修改，请先由审计人或负责人退回'), { code: 409 })
+  const text = String(summary || '').trim()
+  if (!text) throw Object.assign(new Error('交付说明不能为空'), { code: 400 })
+  const id = 'submission-' + randomUUID()
+  const ts = now()
+  const version = (db.prepare('SELECT MAX(version) v FROM task_submissions WHERE task_id = ?').get(taskId).v || 0) + 1
+  db.exec('BEGIN')
+  let savedArtifacts
+  try {
+    db.prepare(`INSERT INTO task_submissions (id, task_id, version, submitted_by, summary, test_report, status, created_ts) VALUES (?,?,?,?,?,?, 'submitted', ?)`)
+      .run(id, taskId, version, actor, text.slice(0, 12000), String(test_report || '').slice(0, 12000), ts)
+    savedArtifacts = registerArtifacts(taskId, id, artifacts, ts)
+    db.prepare("UPDATE project_tasks SET status='进行中', delivery_status='submitted', active_submission_id=?, updated_ts=? WHERE id=?").run(id, ts, taskId)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+  addMessage({ room: task.room, agent: actor, kind: 'delivery_submitted', body: `【交付提交 v${version}】${text}\n验证：${String(test_report || '未填写')}\n交付物：${savedArtifacts.map((a) => a.name).join('、')}\n下一关：${task.auditor} 审计；${task.approver} 终审。`, meta: { task_id: taskId, submission_id: id, version, event_type: 'submitted', recipients: [task.auditor, task.approver], artifacts: savedArtifacts.map(artifactView) } })
+  const ticket = await notifyDelivery(task, { id, version, submitted_by: actor, summary: text, test_report }, task.auditor, 'review')
+  return { ...deliveryView(taskId), notification_ticket: ticket }
+}
+
+async function reviewDelivery(submissionId, { from, verdict, body }) {
+  const submission = submissionById(submissionId)
+  const task = taskById(submission.task_id)
+  const actor = actorId(from)
+  if (actor !== task.auditor) throw Object.assign(new Error(`只有指定审计人 ${task.auditor} 能审计；当前身份为 ${actor}`), { code: 403 })
+  if (task.active_submission_id !== submissionId || task.delivery_status !== 'submitted') throw Object.assign(new Error('该版本不在待审计状态，不能重复或越级审计'), { code: 409 })
+  const decision = String(verdict || '').toLowerCase()
+  if (!['pass', 'reject'].includes(decision)) throw Object.assign(new Error('审计 verdict 必须是 pass 或 reject'), { code: 400 })
+  const text = String(body || '').trim()
+  if (!text) throw Object.assign(new Error('审计结论不能为空'), { code: 400 })
+  const ts = now()
+  const passed = decision === 'pass'
+  db.exec('BEGIN')
+  try {
+    db.prepare('INSERT INTO task_reviews (id, submission_id, task_id, role, reviewer, verdict, body, created_ts) VALUES (?,?,?,?,?,?,?,?)')
+      .run('review-' + randomUUID(), submissionId, task.id, 'audit', actor, decision, text.slice(0, 12000), ts)
+    db.prepare('UPDATE task_submissions SET status = ? WHERE id = ?').run(passed ? 'audit_approved' : 'audit_rejected', submissionId)
+    db.prepare('UPDATE project_tasks SET delivery_status = ?, updated_ts = ? WHERE id = ?').run(passed ? 'audit_approved' : 'changes_requested', ts, task.id)
+    db.exec('COMMIT')
+  } catch (error) { db.exec('ROLLBACK'); throw error }
+  addMessage({ room: task.room, agent: actor, kind: 'delivery_audit', body: `【Codex 审计 · ${passed ? '通过' : '退回'} · v${submission.version}】${text}${passed ? `\n下一关：${task.approver} 终审。` : '\n已退回执行人修改后重新提交。'}`, meta: { task_id: task.id, submission_id: submissionId, version: submission.version, event_type: passed ? 'audit_passed' : 'audit_rejected', verdict: decision, recipients: [task.approver, submission.submitted_by] } })
+  const ticket = passed
+    ? await notifyDelivery(task, submission, task.approver, 'approve')
+    : await notifyDelivery(task, submission, submission.submitted_by, 'revise')
+  return { ...deliveryView(task.id), notification_ticket: ticket }
+}
+
+async function approveDelivery(submissionId, { from, verdict, body }) {
+  const submission = submissionById(submissionId)
+  const task = taskById(submission.task_id)
+  const actor = actorId(from)
+  if (actor !== task.approver) throw Object.assign(new Error(`只有上级负责人 ${task.approver} 能终审；当前身份为 ${actor}`), { code: 403 })
+  if (task.active_submission_id !== submissionId || !['submitted', 'audit_approved'].includes(task.delivery_status)) throw Object.assign(new Error('该版本不在可终审状态'), { code: 409 })
+  const decision = String(verdict || '').toLowerCase()
+  if (!['pass', 'reject'].includes(decision)) throw Object.assign(new Error('终审 verdict 必须是 pass 或 reject'), { code: 400 })
+  if (decision === 'pass' && task.delivery_status !== 'audit_approved') throw Object.assign(new Error('Codex 尚未审计通过，负责人可以退回但不能越级判定交付'), { code: 409 })
+  const text = String(body || '').trim()
+  if (!text) throw Object.assign(new Error('终审结论不能为空'), { code: 400 })
+  const ts = now()
+  const passed = decision === 'pass'
+  db.exec('BEGIN')
+  try {
+    db.prepare('INSERT INTO task_reviews (id, submission_id, task_id, role, reviewer, verdict, body, created_ts) VALUES (?,?,?,?,?,?,?,?)')
+      .run('review-' + randomUUID(), submissionId, task.id, 'approval', actor, decision, text.slice(0, 12000), ts)
+    db.prepare('UPDATE task_submissions SET status = ? WHERE id = ?').run(passed ? 'delivered' : 'owner_rejected', submissionId)
+    db.prepare('UPDATE project_tasks SET status = ?, stage = ?, delivery_status = ?, updated_ts = ? WHERE id = ?')
+      .run(passed ? '已完成' : '进行中', passed ? '交付' : task.stage, passed ? 'delivered' : 'changes_requested', ts, task.id)
+    db.exec('COMMIT')
+  } catch (error) { db.exec('ROLLBACK'); throw error }
+  addMessage({ room: task.room, agent: actor, kind: 'delivery_approval', body: `【Gemini 终审 · ${passed ? '判定交付' : '退回'} · v${submission.version}】${text}${passed ? '\n审计与终审均已完成，本任务通关。' : '\n已退回执行人，修改后须重新提交并再次审计。'}`, meta: { task_id: task.id, submission_id: submissionId, version: submission.version, event_type: passed ? 'delivered' : 'approval_rejected', verdict: decision, recipients: [task.auditor, submission.submitted_by] } })
+  const ticket = passed
+    ? null
+    : await notifyDelivery(task, submission, submission.submitted_by, 'revise')
+  return { ...deliveryView(task.id), notification_ticket: ticket }
+}
+
+function artifactById(id) {
+  const artifact = db.prepare('SELECT * FROM task_artifacts WHERE id = ?').get(id)
+  if (!artifact) throw Object.assign(new Error('交付物不存在'), { code: 404 })
+  if (!existsSync(artifact.path) || !statSync(artifact.path).isFile()) throw Object.assign(new Error('交付物原文件已移动或删除，无法下载'), { code: 410 })
+  return artifact
+}
+
 function listRooms() {
   return db.prepare('SELECT * FROM rooms ORDER BY created_ts ASC').all().map((r) => ({
     ...r, members: parse(r.members) || [],
@@ -385,7 +641,7 @@ function ensureRoom({ id, name, topic, members, stage, lifecycle, owner, level, 
     }
     agent_id = validAssignedAgent(agent_id, Boolean(parent_id))
     owner = String(owner || (agent_id ? PROJECT_AGENTS[agent_id] : '')).trim().slice(0, 80)
-    const roomMembers = parent_id ? [...new Set([agent_id, 'yg'])] : (members || ['lead', 'codex', 'doubao', 'yg'])
+    const roomMembers = parent_id ? [...new Set([agent_id, 'yg'])] : (members || ['lead', 'codex', 'doubao', 'gemini', 'antigravity', 'yg'])
     const nextLifecycle = validLifecycle(parent_id ? '已立项' : lifecycle)
     db.prepare(`INSERT INTO rooms
       (id, name, topic, members, created_ts, stage, lifecycle, owner, level, parent_id, parent_task_id, agent_id, goal, due_date)
@@ -557,23 +813,31 @@ function onPath(name) {
 
 function resolveAdapter(to) {
   const env = process.env
+  const c = cfg()
   const t = String(to || '').toLowerCase()
   if (t === 'codex' || t === 'codex-main') {
     const p = firstExisting([
-      env.HUB_CODEX_CMD,
+      env.HUB_CODEX_CMD || c.codex_cmd || c.codexCmd,
       path.join(env.LOCALAPPDATA || '', 'codex-cli', 'node_modules', '.bin', 'codex.cmd'),
     ]) || onPath('codex')
     if (!p) throw new Error('codex CLI 未找到；设 HUB_CODEX_CMD')
+    const sandbox = env.HUB_CODEX_SANDBOX || c.codex_sandbox || 'workspace-write'
+    if (!['read-only', 'workspace-write', 'danger-full-access'].includes(sandbox)) {
+      throw new Error('codex_sandbox 只支持 read-only / workspace-write / danger-full-access')
+    }
+    const resumeSandbox = sandbox === 'danger-full-access'
+      ? ['--dangerously-bypass-approvals-and-sandbox']
+      : ['-c', `sandbox_mode="${sandbox}"`, '-c', 'approval_policy="never"']
     return {
       agent: 'codex', path: p, nativeSession: true,
       args: (o) => o.sessionId
-        ? ['exec', 'resume', o.sessionId, '--json', '--skip-git-repo-check', '-']
-        : ['exec', '--json', '--skip-git-repo-check', '-C', o.cwd, '-s', 'workspace-write', '-'],
+        ? ['exec', 'resume', o.sessionId, '--json', '--skip-git-repo-check', ...resumeSandbox, '-']
+        : ['exec', '--json', '--skip-git-repo-check', '-C', o.cwd, '-s', sandbox, '-'],
     }
   }
   if (t === 'doubao') {
     const p = firstExisting([
-      env.HUB_DOUBAO_CMD,
+      env.HUB_DOUBAO_CMD || c.doubao_cmd || c.doubaoCmd,
       path.join(env.LOCALAPPDATA || '', 'doubao_cli', 'app', 'current', 'doubao.exe'),
     ]) || onPath('doubao')
     if (!p) throw new Error('豆包 CLI 未找到；设 HUB_DOUBAO_CMD')
@@ -586,7 +850,7 @@ function resolveAdapter(to) {
   }
   if (t === 'dsh' || t === 'dsh-worker') {
     const p = firstExisting([
-      env.HUB_DSH_CMD,
+      env.HUB_DSH_CMD || c.dsh_cmd || c.dshCmd,
       path.join(env.LOCALAPPDATA || '', 'Programs', 'DeepSeek Harness', 'resources', 'runtime', 'cli', 'bin', 'dsh.cmd'),
     ]) || onPath('dsh')
     if (!p) throw new Error('dsh CLI 未找到；设 HUB_DSH_CMD')
@@ -600,18 +864,51 @@ function resolveAdapter(to) {
       env: { DSH_PERMISSION_MODE: 'danger-full-access' },
     }
   }
-  // Gemini CLI：非交互模式只吃一个短 prompt，所以把任务写进文件、命令行只传指针（免掉 Windows 引号地狱）。
+  // Gemini 可走 CLI，也可走独立 Antigravity/Gemini 会话（个人版 Gemini CLI 停用后使用后者）。
   if (t === 'gemini' || t === 'gemini-cli') {
+    const driver = env.HUB_GEMINI_DRIVER || c.gemini_driver || 'cli'
+    if (driver === 'antigravity') {
+      const bridge = env.AGENT_HUD_BRIDGE || c.agent_hud_bridge
+      if (!bridge) throw new Error('Gemini 的 Antigravity 驱动需要 Agent HUD Bridge')
+      return {
+        agent: 'gemini', path: process.execPath, nativeSession: true,
+        args: (o) => [path.join(HERE, 'antigravity-adapter.mjs'), o.promptFile, o.room, String(o.ticketId), o.taskId || '', o.sessionId || ''],
+        env: {
+          AGENT_HUD_BRIDGE: bridge,
+          AGENT_HUD_PYTHON: env.AGENT_HUD_PYTHON || c.agent_hud_python || 'python',
+          HUB_ASK_TIMEOUT: env.HUB_ASK_TIMEOUT || '600',
+        },
+      }
+    }
+    if (driver !== 'cli') throw new Error('gemini_driver 只支持 cli / antigravity')
     const p = firstExisting([
-      env.HUB_GEMINI_CMD,
+      env.HUB_GEMINI_CMD || c.gemini_cmd || c.geminiCmd,
       path.join(env.APPDATA || '', 'npm', 'gemini.cmd'),
       path.join(env.LOCALAPPDATA || '', 'Programs', 'gemini', 'gemini.exe'),
     ]) || onPath('gemini')
     if (!p) throw new Error('gemini CLI 没装：npm i -g @google/gemini-cli 之后 @gemini 自动可用（房间这边已经接好）')
     const extra = String(env.HUB_GEMINI_ARGS || '').split(/\s+/).filter(Boolean)
+    const approvalMode = env.HUB_GEMINI_APPROVAL_MODE || c.gemini_approval_mode || 'default'
+    if (!['default', 'auto_edit', 'yolo', 'plan'].includes(approvalMode)) {
+      throw new Error('gemini_approval_mode 只支持 default / auto_edit / yolo / plan')
+    }
     return {
       agent: 'gemini', path: p, promptPointer: true,
-      args: (o) => [...extra, '-p', `Read the task file ${o.promptFile} and follow it. Output only the message body for the room.`],
+      args: (o) => [...extra, '--approval-mode', approvalMode, '-p', `Read the task file ${o.promptFile} and follow it. Output only the message body for the room.`],
+    }
+  }
+  // Antigravity 没有由 Agent Room 直接启动的统一 headless CLI；通过 Agent HUD 投递，回房间才算完成。
+  if (t === 'antigravity') {
+    const bridge = env.AGENT_HUD_BRIDGE || c.agent_hud_bridge
+    if (!bridge) throw new Error('Antigravity 需要 Agent HUD Bridge：hub config set agent_hud_bridge "<agent_hud_mcp.py 路径>"')
+    return {
+      agent: 'antigravity', path: process.execPath, nativeSession: true,
+      args: (o) => [path.join(HERE, 'antigravity-adapter.mjs'), o.promptFile, o.room, String(o.ticketId), o.taskId || '', o.sessionId || ''],
+      env: {
+        AGENT_HUD_BRIDGE: bridge,
+        AGENT_HUD_PYTHON: env.AGENT_HUD_PYTHON || c.agent_hud_python || 'python',
+        HUB_ASK_TIMEOUT: env.HUB_ASK_TIMEOUT || '600',
+      },
     }
   }
   // 其它任何 CLI（WorkBuddy / TRAE / Claude / 自研）：用 HUB_CUSTOM_CMD 模板接入。
@@ -625,7 +922,7 @@ function resolveAdapter(to) {
     const [exe, ...rest] = raw.split(/\s+/)
     return { agent: t, path: exe, promptPointer: true, args: (o) => rest.map((a) => a.replace('{prompt_file}', o.promptFile)) }
   }
-  throw Object.assign(new Error(`未知目标 ${to}（codex | doubao | dsh | gemini | workbuddy | custom）`), { code: 400 })
+  throw Object.assign(new Error(`未知目标 ${to}（codex | doubao | dsh | gemini | antigravity | workbuddy | custom）`), { code: 400 })
 }
 
 function buildPrompt({ room, to, ask, from, subproject = '', continued = false, handover = false }) {
@@ -650,7 +947,8 @@ ${from}：${ask}
 
 ## 规则
 - 只用中文，先给结论，再给要点；${hint}
-- 直接输出要发到项目房间的正文，不要自己再调工具重复发消息。
+- 普通对话直接输出要发到项目房间的正文，不要自己再调工具重复发消息。
+- 如果本次消息包含交付提交、审计、终审或退回重交要求，必须读取实际交付物并执行对应 CLI/MCP 操作；不要只在聊天里声称完成。
 `
   const ctx = handover
     ? '## 上一个会话达到上下文上限后的项目交接记录'
@@ -671,14 +969,15 @@ ${from}：${ask}
 ## 规则
 - 只用中文，先给结论，再给要点；${hint}
 - 不要复述本提示词，不要加客套话。
-- 直接输出要发到项目房间的正文，不要自己再调工具重复发消息。
+- 普通对话直接输出要发到项目房间的正文，不要自己再调工具重复发消息。
+- 如果本次消息包含交付提交、审计、终审或退回重交要求，必须读取实际交付物并执行对应 CLI/MCP 操作；不要只在聊天里声称完成。
 `
 }
 
-function runAdapter({ adapter, cwd, prompt, promptFile, timeoutMs, sessionId = null }) {
+function runAdapter({ adapter, cwd, prompt, promptFile, timeoutMs, sessionId = null, room = '', ticketId = 0, taskId = '' }) {
   return new Promise((resolve) => {
     const started = Date.now()
-    const args = adapter.args({ cwd, promptFile, sessionId })
+    const args = adapter.args({ cwd, promptFile, sessionId, room, ticketId, taskId })
     const env = { ...process.env, PATH: `${NODE_BIN};${process.env.PATH || ''}`, HUB_AGENT: adapter.agent, ...(adapter.env || {}) }
     let child
     if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(adapter.path)) {
@@ -723,6 +1022,7 @@ function parseAdapterOutput(adapter, out) {
       bodies.push(doc.item.text)
     }
     if (adapter.agent === 'dsh-worker' && doc.type === 'final' && doc.text) bodies.push(doc.text)
+    if (['antigravity', 'gemini'].includes(adapter.agent) && doc.type === 'antigravity_result' && doc.text) bodies.push(doc.text)
     if (adapter.agent === 'doubao' && doc.type === 'result' && !doc.is_error) {
       const content = doc.result?.content ?? doc.result?.text ?? doc.content
       if (typeof content === 'string' && content.trim()) bodies.push(content)
@@ -776,8 +1076,8 @@ async function ask({ room, to, text, from = 'yg', cwd, subproject = '', taskId =
       const promptFile = path.join(workdir, `${adapter.agent}-${ticketId}-${Date.now()}.prompt.md`)
       try { writeFileSync(promptFile, prompt) } catch {}
       const out = await runAdapter({
-        adapter, cwd: workdir, prompt, promptFile, sessionId,
-        timeoutMs: Number(process.env.HUB_ASK_TIMEOUT || 300) * 1000,
+        adapter, cwd: workdir, prompt, promptFile, sessionId, room, ticketId, taskId,
+        timeoutMs: Number(process.env.HUB_ASK_TIMEOUT || 600) * 1000,
       })
       return { out, parsed: parseAdapterOutput(adapter, out), promptFile }
     }
@@ -936,6 +1236,9 @@ const server = createServer(async (req, res) => {
           db.prepare('DELETE FROM cursors WHERE room = ?').run(roomId)
           db.prepare('DELETE FROM agent_sessions WHERE room = ?').run(roomId)
           db.prepare('DELETE FROM project_stages WHERE room = ?').run(roomId)
+          db.prepare('DELETE FROM task_reviews WHERE task_id IN (SELECT id FROM project_tasks WHERE room = ?)').run(roomId)
+          db.prepare('DELETE FROM task_artifacts WHERE task_id IN (SELECT id FROM project_tasks WHERE room = ?)').run(roomId)
+          db.prepare('DELETE FROM task_submissions WHERE task_id IN (SELECT id FROM project_tasks WHERE room = ?)').run(roomId)
           db.prepare('DELETE FROM project_tasks WHERE room = ?').run(roomId)
           db.prepare('DELETE FROM rooms WHERE id = ?').run(roomId)
         }
@@ -978,6 +1281,34 @@ const server = createServer(async (req, res) => {
       const b = await readBody(req)
       return json(res, 202, await addTaskComment(id, b))
     }
+    const deliveryMatch = p.match(/^\/api\/tasks\/([^/]+)\/delivery$/)
+    if (deliveryMatch && req.method === 'GET') return json(res, 200, deliveryView(decodeURIComponent(deliveryMatch[1])))
+    const submitMatch = p.match(/^\/api\/tasks\/([^/]+)\/submit$/)
+    if (submitMatch && req.method === 'POST') {
+      const b = await readBody(req)
+      return json(res, 201, await submitDelivery(decodeURIComponent(submitMatch[1]), b))
+    }
+    const reviewMatch = p.match(/^\/api\/submissions\/([^/]+)\/(review|approve)$/)
+    if (reviewMatch && req.method === 'POST') {
+      const b = await readBody(req)
+      const fn = reviewMatch[2] === 'review' ? reviewDelivery : approveDelivery
+      return json(res, 200, await fn(decodeURIComponent(reviewMatch[1]), b))
+    }
+    const artifactMatch = p.match(/^\/api\/artifacts\/([^/]+)\/download$/)
+    if (artifactMatch && req.method === 'GET') {
+      const artifact = artifactById(decodeURIComponent(artifactMatch[1]))
+      const size = statSync(artifact.path).size
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': size,
+        'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(artifact.name)}`,
+        'x-content-sha256': artifact.sha256,
+      })
+      const stream = createReadStream(artifact.path)
+      stream.on('error', () => { try { res.destroy() } catch {} })
+      stream.pipe(res)
+      return
+    }
     const taskMatch = p.match(/^\/api\/tasks\/([^/]+)$/)
     if (taskMatch && req.method === 'PATCH') {
       const b = await readBody(req)
@@ -989,6 +1320,9 @@ const server = createServer(async (req, res) => {
       if (children) return json(res, 400, { error: '这条主任务下仍有子项目，请先处理子项目后再删除任务' })
       const result = db.prepare('DELETE FROM project_tasks WHERE id = ?').run(id)
       if (!result.changes) return json(res, 404, { error: '任务不存在' })
+      db.prepare('DELETE FROM task_reviews WHERE task_id = ?').run(id)
+      db.prepare('DELETE FROM task_artifacts WHERE task_id = ?').run(id)
+      db.prepare('DELETE FROM task_submissions WHERE task_id = ?').run(id)
       return json(res, 200, { deleted: id })
     }
 

@@ -19,6 +19,7 @@ try {
     'hub-daemon.mjs',
     'hub.mjs',
     'hub-mcp.mjs',
+    'antigravity-adapter.mjs',
     'ui.html',
     'projects.html',
     'open-office-room.cmd',
